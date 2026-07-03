@@ -1,0 +1,5 @@
+{
+  "repository": "openshift/release",
+  "label": "network-access-rehearsals-ok",
+  "comment": "/pj-rehearse network-access-allowed"
+}
