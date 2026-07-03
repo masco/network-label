@@ -9,6 +9,47 @@ import sys
 import requests
 
 GITHUB_API = "https://api.github.com"
+GITHUB_HEADERS = {
+    "Accept": "application/vnd.github.v3+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+}
+
+
+def github_headers(token):
+    return {**GITHUB_HEADERS, "Authorization": f"Bearer {token}"}
+
+
+def github_auth_error(resp):
+    message = "Authentication failed — check your token"
+    try:
+        detail = resp.json().get("message")
+        if detail:
+            message = f"{message}: {detail}"
+    except ValueError:
+        pass
+
+    required = resp.headers.get("X-Accepted-GitHub-Permissions")
+    if required:
+        message += f"\n\nRequired token permissions: {required}"
+
+    if "Resource not accessible by personal access token" in message:
+        message += (
+            "\n\nFor openshift/release, use a fine-grained PAT with repository access to"
+            " openshift/release and these permissions:\n"
+            "  • Pull requests: Read\n"
+            "  • Issues: Read and write\n"
+            "  • Metadata: Read (added automatically)\n"
+            "Or a classic PAT with the 'public_repo' scope."
+        )
+
+    sso = resp.headers.get("X-GitHub-SSO")
+    if sso:
+        message += (
+            f"\n\nSSO required for this org. Authorize your token at: {sso.split('url=')[-1]}"
+            if "url=" in sso
+            else f"\n\nSSO authorization required ({sso})"
+        )
+    return message
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html>
@@ -75,12 +116,57 @@ def load_config():
     return config
 
 
-def process_pr(repo, pr_number, auth):
+def load_token():
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        return token
+    token = getpass.getpass("GitHub personal access token: ").strip()
+    if not token:
+        sys.exit("Error: a GitHub token is required (set GITHUB_TOKEN or enter at prompt)")
+    return token
+
+
+def check_github_response(resp, context):
+    if resp.status_code == 401:
+        sys.exit(f"Error: {github_auth_error(resp)} ({context})")
+    if resp.status_code == 403:
+        sys.exit(f"Error: {github_auth_error(resp)} ({context})")
+    if resp.status_code != 200:
+        sys.exit(f"Error: GitHub returned {resp.status_code} while {context}")
+
+
+def verify_token(token, repo):
+    try:
+        user_resp = requests.get(
+            f"{GITHUB_API}/user",
+            headers=github_headers(token),
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        sys.exit(f"Error: could not reach GitHub API — {e}")
+
+    check_github_response(user_resp, "verifying token")
+    user = user_resp.json().get("login", "unknown")
+    print(f"Authenticated as {user}")
+
+    try:
+        repo_resp = requests.get(
+            f"{GITHUB_API}/repos/{repo}",
+            headers=github_headers(token),
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        sys.exit(f"Error: could not reach GitHub API — {e}")
+
+    check_github_response(repo_resp, f"checking access to {repo}")
+    print(f"Repo access OK: {repo}")
+
+
+def process_pr(repo, pr_number, token):
     try:
         pr_resp = requests.get(
             f"{GITHUB_API}/repos/{repo}/pulls/{pr_number}",
-            auth=auth,
-            headers={"Accept": "application/vnd.github.v3+json"},
+            headers=github_headers(token),
             timeout=15,
         )
     except requests.RequestException as e:
@@ -89,7 +175,9 @@ def process_pr(repo, pr_number, auth):
     if pr_resp.status_code == 404:
         return 404, {"status": "error", "message": f"PR #{pr_number} not found in {repo}"}
     if pr_resp.status_code == 401:
-        return 502, {"status": "error", "message": "Authentication failed — check credentials"}
+        return 502, {"status": "error", "message": github_auth_error(pr_resp)}
+    if pr_resp.status_code == 403:
+        return 502, {"status": "error", "message": github_auth_error(pr_resp)}
     if pr_resp.status_code != 200:
         return 502, {"status": "error", "message": f"GitHub returned {pr_resp.status_code}"}
 
@@ -102,15 +190,14 @@ def process_pr(repo, pr_number, auth):
     return repo, pr_number, pr_data, label_names
 
 
-def post_comment(repo, pr_number, label_names, comment, label, auth):
+def post_comment(repo, pr_number, label_names, comment, label, token):
     if label in label_names:
         return 200, {"status": "skipped", "reason": f"PR #{pr_number} already has label '{label}'"}
 
     try:
         comment_resp = requests.post(
             f"{GITHUB_API}/repos/{repo}/issues/{pr_number}/comments",
-            auth=auth,
-            headers={"Accept": "application/vnd.github.v3+json"},
+            headers=github_headers(token),
             json={"body": comment},
             timeout=15,
         )
@@ -123,14 +210,16 @@ def post_comment(repo, pr_number, label_names, comment, label, auth):
             "message": f"Comment added to PR #{pr_number}",
             "comment_url": comment_resp.json().get("html_url", ""),
         }
+    if comment_resp.status_code in (401, 403):
+        return 502, {"status": "error", "message": github_auth_error(comment_resp)}
 
     return 502, {"status": "error", "message": f"Failed to post comment — GitHub returned {comment_resp.status_code}"}
 
 
 class PRCommentServer(http.server.HTTPServer):
-    def __init__(self, addr, handler, username, token, config):
+    def __init__(self, addr, handler, token, config):
         super().__init__(addr, handler)
-        self.auth = (username, token)
+        self.token = token
         self.config = config
 
 
@@ -180,31 +269,33 @@ class PRCommentHandler(http.server.BaseHTTPRequestHandler):
 
         config = self.server.config
         repo = config["repository"]
-        auth = self.server.auth
+        token = self.server.token
 
-        result = process_pr(repo, pr_number, auth)
+        result = process_pr(repo, pr_number, token)
         if isinstance(result, tuple) and len(result) == 2:
             self._send_json(result[0], result[1])
             return
 
         repo, pr_number, pr_data, label_names = result
-        status_code, body = post_comment(repo, pr_number, label_names, config["comment"], config["label"], auth)
+        status_code, body = post_comment(repo, pr_number, label_names, config["comment"], config["label"], token)
         self._send_json(status_code, body)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="PR Comment Server")
-    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
 
     config = load_config()
-    print(f"Configured for repo: {config['repository']}")
+    repo = config["repository"]
+    print(f"Configured for repo: {repo}")
 
-    username = input("GitHub username: ")
-    token = getpass.getpass("GitHub token: ")
+    token = load_token()
+    verify_token(token, repo)
 
-    server = PRCommentServer(("", args.port), PRCommentHandler, username, token, config)
-    print(f"Server running on http://localhost:{args.port}")
+    server = PRCommentServer(("0.0.0.0", args.port), PRCommentHandler, token, config)
+    print(f"Server running on http://127.0.0.1:{args.port}")
+    
 
     try:
         server.serve_forever()
